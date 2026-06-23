@@ -8,6 +8,7 @@ use centaur_session_core::{
 };
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use sqlx::{
     FromRow, PgPool,
     postgres::{PgListener, PgPoolOptions},
@@ -34,6 +35,26 @@ pub struct ClaimExecutionResult {
     /// `running`. False means another request already claimed it (or it is
     /// terminal), so the caller must not drive the execution.
     pub claimed: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreatedMcpToken {
+    pub token: String,
+    pub token_id: String,
+    pub principal_id: String,
+    pub name: String,
+    pub scopes: Vec<String>,
+    pub expires_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct McpTokenPrincipal {
+    pub token_id: String,
+    pub principal_id: String,
+    pub name: String,
+    pub scopes: Vec<String>,
+    pub expires_at: Option<OffsetDateTime>,
 }
 
 #[derive(Clone)]
@@ -67,6 +88,90 @@ impl PgSessionStore {
         let mut listener = PgListener::connect_with(&self.pool).await?;
         listener.listen(SESSION_EVENTS_CHANNEL).await?;
         Ok(SessionEventListener { listener })
+    }
+
+    pub async fn create_mcp_token(
+        &self,
+        principal_id: &str,
+        name: &str,
+        scopes: &[String],
+        expires_at: Option<OffsetDateTime>,
+    ) -> Result<CreatedMcpToken, SessionStoreError> {
+        let token = new_mcp_token_secret();
+        let token_hash = mcp_token_hash(&token);
+        let token_id = prefixed_id("mcp_tok");
+        let row = sqlx::query_as::<_, McpTokenRow>(
+            r#"
+            insert into centaur_mcp_tokens
+                (token_id, token_hash, principal_id, name, scopes, expires_at)
+            values ($1, $2, $3, $4, $5, $6)
+            returning token_id, principal_id, name, scopes, expires_at, created_at
+            "#,
+        )
+        .bind(&token_id)
+        .bind(&token_hash)
+        .bind(principal_id)
+        .bind(name)
+        .bind(scopes)
+        .bind(expires_at)
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(CreatedMcpToken {
+            token,
+            token_id: row.token_id,
+            principal_id: row.principal_id,
+            name: row.name,
+            scopes: row.scopes,
+            expires_at: row.expires_at,
+            created_at: row.created_at,
+        })
+    }
+
+    pub async fn authenticate_mcp_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<McpTokenPrincipal>, SessionStoreError> {
+        let normalized = token.trim();
+        if !normalized.starts_with("cmcp_") {
+            return Ok(None);
+        }
+        let token_hash = mcp_token_hash(normalized);
+        let row = sqlx::query_as::<_, McpTokenPrincipalRow>(
+            r#"
+            select token_id, principal_id, name, scopes, expires_at
+            from centaur_mcp_tokens
+            where token_hash = $1
+              and revoked_at is null
+              and (expires_at is null or expires_at > now())
+            "#,
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        sqlx::query(
+            r#"
+            update centaur_mcp_tokens
+            set last_used_at = now(), updated_at = now()
+            where token_id = $1
+            "#,
+        )
+        .bind(&row.token_id)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(Some(McpTokenPrincipal {
+            token_id: row.token_id,
+            principal_id: row.principal_id,
+            name: row.name,
+            scopes: row.scopes,
+            expires_at: row.expires_at,
+        }))
     }
 
     pub async fn create_or_get_session(
@@ -787,6 +892,25 @@ struct SessionRow {
     updated_at: OffsetDateTime,
 }
 
+#[derive(Debug, FromRow)]
+struct McpTokenRow {
+    token_id: String,
+    principal_id: String,
+    name: String,
+    scopes: Vec<String>,
+    expires_at: Option<OffsetDateTime>,
+    created_at: OffsetDateTime,
+}
+
+#[derive(Debug, FromRow)]
+struct McpTokenPrincipalRow {
+    token_id: String,
+    principal_id: String,
+    name: String,
+    scopes: Vec<String>,
+    expires_at: Option<OffsetDateTime>,
+}
+
 impl TryFrom<SessionRow> for Session {
     type Error = SessionStoreError;
 
@@ -946,13 +1070,25 @@ fn prefixed_id(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::new_v4().simple())
 }
 
+fn new_mcp_token_secret() -> String {
+    format!(
+        "cmcp_{}{}",
+        Uuid::new_v4().simple(),
+        Uuid::new_v4().simple()
+    )
+}
+
+fn mcp_token_hash(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
 pub fn default_metadata(metadata: Option<Value>) -> Value {
     metadata.unwrap_or_else(empty_object)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::SessionEventNotification;
+    use super::{SessionEventNotification, mcp_token_hash, new_mcp_token_secret};
 
     #[test]
     fn parses_session_event_notification_payload() {
@@ -966,5 +1102,16 @@ mod tests {
                 event_id: 42,
             }
         );
+    }
+
+    #[test]
+    fn mcp_tokens_have_expected_prefix_and_hash_without_leaking_secret() {
+        let token = new_mcp_token_secret();
+        assert!(token.starts_with("cmcp_"));
+        assert_eq!(token.len(), "cmcp_".len() + 64);
+
+        let hash = mcp_token_hash(&token);
+        assert_eq!(hash.len(), 64);
+        assert_ne!(hash, token);
     }
 }

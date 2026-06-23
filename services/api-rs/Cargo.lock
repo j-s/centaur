@@ -979,6 +979,7 @@ dependencies = [
  "centaur-telemetry",
  "dashmap",
  "futures-util",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
@@ -994,8 +995,10 @@ name = "centaur-session-sqlx"
 version = "0.1.0"
 dependencies = [
  "centaur-session-core",
+ "hex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "thiserror",
  "time",

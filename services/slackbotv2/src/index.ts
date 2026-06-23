@@ -24,6 +24,7 @@ import { conflateChatSdkStream } from './conflate'
 import { observeSeconds, slackbotMetrics } from './metrics'
 import {
   collectInitialContext,
+  createSlackMcpToken,
   forwardToSessionApi,
   harnessRestartPreamble,
   isRetryableSessionApiError,
@@ -41,6 +42,7 @@ import type {
   SlackbotV2ApiAttachment,
   SlackbotV2ApiMessage,
   SlackbotV2ExecuteSessionResponse,
+  SlackbotV2McpTokenResponse,
   SlackbotV2MessageMode,
   SlackbotV2Options,
   SlackbotV2RenderObligation,
@@ -70,6 +72,7 @@ export type {
   SlackbotV2ExecuteSessionRequest,
   SlackbotV2ExecuteSessionResponse,
   SlackbotV2Fetch,
+  SlackbotV2McpTokenResponse,
   SlackbotV2Options,
   SlackbotV2SessionMessage,
   SlackbotV2SessionMessageRole
@@ -134,6 +137,7 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
 
   chat.onNewMention(async (thread, message) => {
     if (!isAllowedSlackMessage(message, options, logger)) return
+    if (await handleSlackMcpTokenRequest(thread, message, options)) return
     await handleSlackMessageHandoff(thread, message, {
       assistantStatusRequested: true,
       mode: 'execute',
@@ -146,6 +150,7 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
 
   chat.onSubscribedMessage(async (thread, message) => {
     if (!isAllowedSlackMessage(message, options, logger)) return
+    if (await handleSlackMcpTokenRequest(thread, message, options)) return
     await handleSlackMessageHandoff(thread, message, {
       assistantStatusRequested: message.isMention === true,
       mode: message.isMention === true ? 'execute' : 'append',
@@ -352,6 +357,91 @@ function createHandoffTrace(
     startedAtMs: nowMs(),
     threadId: thread.id
   }
+}
+
+async function handleSlackMcpTokenRequest(
+  thread: Thread<SlackbotV2ThreadState>,
+  message: ChatMessage,
+  options: SlackbotV2Options
+): Promise<boolean> {
+  if (!isSlackMcpTokenRequest(message)) return false
+  const directMessage = isSlackDirectMessage(message)
+  if (!directMessage && message.isMention !== true) return false
+
+  const trace: SlackbotV2Trace = {
+    includeContext: false,
+    messageId: message.id,
+    mode: 'append',
+    openStream: false,
+    startedAtMs: nowMs(),
+    threadId: thread.id
+  }
+  if (!directMessage) {
+    await thread.post('For safety, DM me `mcp token` to create a Centaur MCP bearer token.')
+    traceLog(options, 'slackbotv2_mcp_token_channel_refused', trace)
+    return true
+  }
+
+  try {
+    const serialized = await serializeMessage(message)
+    const token = await createSlackMcpToken(options, serialized)
+    await thread.post(slackMcpTokenMessage(options, token))
+    traceLog(options, 'slackbotv2_mcp_token_created', trace, {
+      principal_id: token.principal_id,
+      token_id: token.token_id
+    })
+  } catch (error) {
+    traceWarn(options, 'slackbotv2_mcp_token_failed', trace, {
+      error: errorMessage(error)
+    })
+    await thread.post('I could not create a Centaur MCP token right now.')
+  }
+  return true
+}
+
+function isSlackMcpTokenRequest(message: ChatMessage): boolean {
+  let text = normalizeSlackText(message.text)
+  if (message.isMention === true) {
+    text = text.replace(/^@[A-Z0-9]+\b[:,]?\s*/i, '')
+  }
+  text = text.replace(/^@centaur\b[:,]?\s*/i, '').trim()
+  return /^(?:(?:please\s+)?(?:create|issue|mint|get|generate)\s+(?:me\s+)?(?:an?\s+)?)?(?:centaur\s+)?mcp\s+(?:token|bearer|auth|login)(?:\s+please)?$/i.test(
+    text
+  )
+}
+
+function isSlackDirectMessage(message: ChatMessage): boolean {
+  return slackMessageConversationId(message)?.startsWith('D') === true
+}
+
+function slackMessageConversationId(message: ChatMessage): string | undefined {
+  if (isJsonObject(message.raw)) {
+    const channel = stringValue(message.raw.channel)
+    if (channel) return channel
+  }
+  for (const segment of message.threadId.split(':').slice(1)) {
+    const first = segment.charAt(0)
+    if (first === 'C' || first === 'D' || first === 'G') return segment
+  }
+  return undefined
+}
+
+function slackMcpTokenMessage(
+  options: SlackbotV2Options,
+  token: SlackbotV2McpTokenResponse
+): string {
+  const endpoint = new URL(
+    '/mcp',
+    options.apiUrl.endsWith('/') ? options.apiUrl : `${options.apiUrl}/`
+  ).toString()
+  const expiresAt = token.expires_at ? `Expires: ${token.expires_at}` : 'Expires: never'
+  return [
+    'Centaur MCP bearer token:',
+    `\`\`\`${token.token}\`\`\``,
+    `Endpoint: ${endpoint}`,
+    expiresAt,
+    'Keep it private; it acts as your Slack identity for Centaur MCP tools.'
+  ].join('\n')
 }
 
 function slackWebhookEventType(rawBody: string): string {

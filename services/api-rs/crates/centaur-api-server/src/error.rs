@@ -17,6 +17,8 @@ pub enum ApiError {
     #[error("{0}")]
     Unauthorized(String),
     #[error("{0}")]
+    Forbidden(String),
+    #[error("{0}")]
     NotFound(String),
     #[error("{0}")]
     MethodNotAllowed(String),
@@ -28,6 +30,8 @@ pub enum ApiError {
     /// logged but never returned to the client.
     #[error("{0}")]
     Internal(String),
+    #[error(transparent)]
+    Store(#[from] SessionStoreError),
     #[error(transparent)]
     Runtime(#[from] SessionRuntimeError),
     #[error(transparent)]
@@ -49,11 +53,15 @@ impl IntoResponse for ApiError {
         let status = match &self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed(_) => StatusCode::METHOD_NOT_ALLOWED,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Runtime(SessionRuntimeError::BadRequest(_)) => StatusCode::BAD_REQUEST,
+            Self::Store(SessionStoreError::NotFound { .. }) => StatusCode::NOT_FOUND,
+            Self::Store(SessionStoreError::HarnessConflict { .. })
+            | Self::Store(SessionStoreError::PersonaConflict { .. }) => StatusCode::CONFLICT,
             Self::Runtime(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => {
                 StatusCode::NOT_FOUND
             }
@@ -68,6 +76,7 @@ impl IntoResponse for ApiError {
             Self::Workflow(WorkflowRuntimeError::NotFound(_)) => StatusCode::NOT_FOUND,
             Self::Workflow(WorkflowRuntimeError::Upstream(_)) => StatusCode::BAD_GATEWAY,
             Self::Internal(_)
+            | Self::Store(_)
             | Self::Runtime(_)
             | Self::Workflow(_)
             | Self::Serialize(_)

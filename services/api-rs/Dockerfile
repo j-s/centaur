@@ -26,14 +26,20 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 FROM debian:bookworm-slim
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    apt-get update && apt-get install -y --no-install-recommends ca-certificates python3
+    apt-get update && apt-get install -y --no-install-recommends ca-certificates curl python3 \
+    && curl -LsSf https://astral.sh/uv/install.sh | sh \
+    && install -m 0755 /root/.local/bin/uv /usr/local/bin/uv \
+    && install -m 0755 /root/.local/bin/uvx /usr/local/bin/uvx \
+    && rm -rf /usr/share/doc /usr/share/man /usr/share/info
 COPY --from=builder /usr/local/bin/centaur-api-server /usr/local/bin/centaur-api-server
 WORKDIR /app
 # api-rs discovers tool secret metadata from pyproject.toml at startup so it can
 # register the full tool secret set with iron-control before sandboxes claim.
 COPY tools/ /app/tools/
+COPY centaur_sdk/ /app/centaur_sdk/
 COPY services/workflow-python/ /app/workflow-python/
 COPY workflows/ /app/workflows/
+ENV PYTHONPATH=/app
 ENV PYTHON_WORKFLOW_HOST_PATH=/app/workflow-python/workflow_host.py
 ENV WORKFLOW_DIRS=/app/workflows
 # Infra + harness auth secrets are embedded in the binary at compile time

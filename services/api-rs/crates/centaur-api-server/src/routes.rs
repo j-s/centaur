@@ -4,6 +4,8 @@ use std::{
     convert::TryFrom,
     env,
     path::Path as FsPath,
+    path::PathBuf,
+    process::Command,
     sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
@@ -18,7 +20,7 @@ use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, MatchedPath, Path, Query, Request, State},
-    http::{HeaderMap, Method, StatusCode, Uri},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri},
     middleware::{self, Next},
     response::{
         IntoResponse, Response, Sse,
@@ -29,7 +31,8 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose};
 use centaur_session_core::ThreadKey;
 use centaur_session_runtime::{
-    ExecuteSessionInput, HarnessConflictPolicy, SandboxRuntime, SessionRuntime,
+    ExecuteSessionInput, HarnessConflictPolicy, PersistentToolCallInput, SandboxRuntime,
+    SessionRuntime,
 };
 use centaur_session_sqlx::PgSessionStore;
 use centaur_telemetry::{
@@ -46,13 +49,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use time::OffsetDateTime;
+use time::{Duration as TimeDuration, OffsetDateTime};
 use tower_http::trace::TraceLayer;
 use tracing::Span;
 use uuid::Uuid;
 
 use crate::{
     ApiError,
+    tool_discovery::{DiscoveredTool, ToolDiscoveryConfig, discover_tool_catalog},
     types::{
         AppendMessagesRequest, AppendMessagesResponse, CreateSessionRequest, CreateSessionResponse,
         EmitWorkflowEventRequest, EventsQuery, ExecuteSessionRequest, ExecuteSessionResponse,
@@ -187,6 +191,17 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
+        .route("/mcp", post(mcp_post).get(mcp_get))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(mcp_protected_resource_metadata),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(mcp_protected_resource_metadata),
+        )
+        .route("/api/admin/mcp/tokens", post(create_mcp_token))
+        .route("/api/slack/mcp/tokens", post(create_slack_mcp_token))
         .route(
             "/api/session/{thread_key}",
             post(create_or_get_session).get(get_session_context),
@@ -290,6 +305,693 @@ async fn metrics(State(state): State<AppState>) -> Response {
         Body::from(state.metrics.render()),
     )
         .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateMcpTokenRequest {
+    principal_id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+    #[serde(default)]
+    expires_in_seconds: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateSlackMcpTokenRequest {
+    user_id: String,
+    #[serde(default)]
+    team_id: Option<String>,
+    #[serde(default)]
+    user_name: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+    #[serde(default)]
+    expires_in_seconds: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct CreateMcpTokenResponse {
+    token: String,
+    token_id: String,
+    principal_id: String,
+    name: String,
+    scopes: Vec<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    expires_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+}
+
+async fn create_slack_mcp_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateSlackMcpTokenRequest>,
+) -> Result<Json<CreateMcpTokenResponse>, ApiError> {
+    verify_slackbot_token_issuer(&headers)?;
+    let user_id = request.user_id.trim();
+    if user_id.is_empty() {
+        return Err(ApiError::BadRequest("user_id is required".to_owned()));
+    }
+    let display_name = first_non_empty([
+        request.display_name.as_deref(),
+        request.user_name.as_deref(),
+        request.email.as_deref(),
+        Some(user_id),
+    ]);
+    let principal_id = state
+        .runtime()?
+        .register_slack_user_principal(request.team_id.as_deref(), user_id, display_name.as_deref())
+        .await?;
+    let name = format!(
+        "Slack MCP token for {}",
+        display_name.unwrap_or_else(|| user_id.to_owned())
+    );
+    let scopes = normalize_mcp_scopes(request.scopes);
+    let expires_at = mcp_token_expiration(request.expires_in_seconds)?;
+    let token = PgSessionStore::new(db_pool(&state)?)
+        .create_mcp_token(&principal_id, &name, &scopes, expires_at)
+        .await?;
+
+    Ok(Json(CreateMcpTokenResponse {
+        token: token.token,
+        token_id: token.token_id,
+        principal_id: token.principal_id,
+        name: token.name,
+        scopes: token.scopes,
+        expires_at: token.expires_at,
+        created_at: token.created_at,
+    }))
+}
+
+async fn create_mcp_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateMcpTokenRequest>,
+) -> Result<Json<CreateMcpTokenResponse>, ApiError> {
+    verify_mcp_token_issuer(&headers)?;
+    let principal_id = request.principal_id.trim();
+    if principal_id.is_empty() {
+        return Err(ApiError::BadRequest("principal_id is required".to_owned()));
+    }
+    let name = request
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("Centaur MCP token");
+    let scopes = normalize_mcp_scopes(request.scopes);
+    let expires_at = mcp_token_expiration(request.expires_in_seconds)?;
+    let token = PgSessionStore::new(db_pool(&state)?)
+        .create_mcp_token(principal_id, name, &scopes, expires_at)
+        .await?;
+
+    Ok(Json(CreateMcpTokenResponse {
+        token: token.token,
+        token_id: token.token_id,
+        principal_id: token.principal_id,
+        name: token.name,
+        scopes: token.scopes,
+        expires_at: token.expires_at,
+        created_at: token.created_at,
+    }))
+}
+
+fn first_non_empty<'a>(values: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
+    values
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn normalize_mcp_scopes(scopes: Option<Vec<String>>) -> Vec<String> {
+    let mut scopes = scopes
+        .unwrap_or_else(|| vec!["mcp:tools".to_owned()])
+        .into_iter()
+        .map(|scope| scope.trim().to_owned())
+        .filter(|scope| !scope.is_empty())
+        .collect::<Vec<_>>();
+    scopes.sort();
+    scopes.dedup();
+    if scopes.is_empty() {
+        scopes.push("mcp:tools".to_owned());
+    }
+    scopes
+}
+
+fn mcp_token_expiration(
+    expires_in_seconds: Option<i64>,
+) -> Result<Option<OffsetDateTime>, ApiError> {
+    const DEFAULT_MCP_TOKEN_TTL_SECONDS: i64 = 90 * 24 * 60 * 60;
+    let seconds = expires_in_seconds.unwrap_or(DEFAULT_MCP_TOKEN_TTL_SECONDS);
+    if seconds == 0 {
+        return Ok(None);
+    }
+    if seconds < 0 {
+        return Err(ApiError::BadRequest(
+            "expires_in_seconds must be non-negative".to_owned(),
+        ));
+    }
+    Ok(Some(
+        OffsetDateTime::now_utc() + TimeDuration::seconds(seconds),
+    ))
+}
+
+fn verify_mcp_token_issuer(headers: &HeaderMap) -> Result<(), ApiError> {
+    verify_env_bearer(headers, "CENTAUR_MCP_ADMIN_BEARER", "MCP token issuer")
+}
+
+fn verify_slackbot_token_issuer(headers: &HeaderMap) -> Result<(), ApiError> {
+    verify_env_bearer(headers, "SLACKBOT_API_KEY", "Slackbot MCP token issuer")
+}
+
+fn verify_env_bearer(
+    headers: &HeaderMap,
+    env_name: &str,
+    issuer_name: &str,
+) -> Result<(), ApiError> {
+    let expected = env::var(env_name)
+        .map_err(|_| ApiError::ServiceUnavailable(format!("{issuer_name} is not configured")))?
+        .trim()
+        .to_owned();
+    if expected.is_empty() {
+        return Err(ApiError::ServiceUnavailable(format!(
+            "{issuer_name} is not configured"
+        )));
+    }
+    let actual = bearer_token(headers)
+        .ok_or_else(|| ApiError::Unauthorized("missing bearer token".to_owned()))?;
+    if constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
+        Ok(())
+    } else {
+        Err(ApiError::Unauthorized("invalid bearer token".to_owned()))
+    }
+}
+
+async fn mcp_get() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        Json(json!({
+            "ok": false,
+            "error": "MCP Streamable HTTP requests must use POST for this endpoint",
+        })),
+    )
+        .into_response()
+}
+
+async fn mcp_protected_resource_metadata(headers: HeaderMap) -> Json<Value> {
+    let origin = request_origin(&headers);
+    Json(json!({
+        "resource": format!("{origin}/mcp"),
+        "authorization_servers": [origin],
+        "bearer_methods_supported": ["header"],
+        "scopes_supported": ["mcp:tools"],
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct McpJsonRpcRequest {
+    jsonrpc: Option<String>,
+    #[serde(default)]
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct McpToolCallParams {
+    name: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct CentaurToolMcpArguments {
+    method: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+async fn mcp_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<McpJsonRpcRequest>,
+) -> Result<Response, ApiError> {
+    let Some(principal) = authenticate_mcp_bearer(&state, &headers).await? else {
+        return Ok(mcp_unauthorized(&headers));
+    };
+    if request.jsonrpc.as_deref().unwrap_or("2.0") != "2.0" {
+        return Ok(mcp_json_error(
+            request.id.unwrap_or(Value::Null),
+            -32600,
+            "invalid JSON-RPC version",
+        ));
+    }
+    let Some(id) = request.id.clone() else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+
+    let result = match request.method.as_str() {
+        "initialize" => json!({
+            "protocolVersion": requested_mcp_protocol_version(&request.params),
+            "capabilities": {
+                "tools": {
+                    "listChanged": false,
+                },
+            },
+            "serverInfo": {
+                "name": "centaur",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+        }),
+        "ping" => json!({}),
+        "tools/list" => {
+            ensure_mcp_scope(&principal.scopes, "mcp:tools")?;
+            let mut tools = vec![mcp_whoami_tool()];
+            tools.extend(mcp_centaur_tool_entries()?);
+            json!({
+                "tools": tools,
+            })
+        }
+        "tools/call" => {
+            ensure_mcp_scope(&principal.scopes, "mcp:tools")?;
+            let params = serde_json::from_value::<McpToolCallParams>(request.params.clone())
+                .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+            if params.name == "centaur_whoami" {
+                mcp_whoami_result(&principal, params.arguments)?
+            } else {
+                let Some(tool) = mcp_find_centaur_tool(&params.name)? else {
+                    return Ok(mcp_json_error(id, -32602, "unknown tool"));
+                };
+                mcp_centaur_tool_result(&state, &principal, tool, params.arguments).await?
+            }
+        }
+        _ => return Ok(mcp_json_error(id, -32601, "method not found")),
+    };
+
+    Ok(Json(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    }))
+    .into_response())
+}
+
+fn mcp_whoami_tool() -> Value {
+    json!({
+        "name": "centaur_whoami",
+        "description": "Show the authenticated Centaur MCP principal and token metadata.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false,
+        },
+    })
+}
+
+fn mcp_centaur_tool_entries() -> Result<Vec<Value>, ApiError> {
+    let mut entries = Vec::new();
+    for tool in mcp_centaur_tool_catalog()? {
+        let mut description = tool
+            .description
+            .clone()
+            .unwrap_or_else(|| format!("Centaur tool package {}", tool.package));
+        if tool.requires_proxy {
+            description.push_str(
+                " This tool declares required secrets; remote MCP execution needs the per-principal tool runner.",
+            );
+        }
+        entries.push(json!({
+            "name": tool.name,
+            "description": description,
+            "inputSchema": {
+                "type": "object",
+                "required": ["method"],
+                "properties": {
+                    "method": {
+                        "type": "string",
+                        "description": "Public method on the tool client to call.",
+                    },
+                    "arguments": {
+                        "type": "object",
+                        "description": "Keyword arguments passed to the selected method.",
+                        "additionalProperties": true,
+                    },
+                },
+                "additionalProperties": false,
+            },
+        }));
+    }
+    Ok(entries)
+}
+
+fn mcp_centaur_tool_catalog() -> Result<Vec<DiscoveredTool>, ApiError> {
+    let dirs = ToolDiscoveryConfig {
+        tool_dirs: env::var("TOOL_DIRS").ok(),
+        tools_path: env::var("TOOLS_PATH").ok().map(PathBuf::from),
+        tools_overlay_path: env::var("TOOLS_OVERLAY_PATH").ok().map(PathBuf::from),
+        plugins_dir: env::var("PLUGINS_DIR").ok().map(PathBuf::from),
+        tools_config: env::var("TOOLS_CONFIG").ok().map(PathBuf::from),
+    }
+    .resolve_tool_dirs()
+    .map_err(|error| ApiError::Internal(error.to_string()))?;
+    Ok(discover_tool_catalog(&dirs)
+        .map_err(|error| ApiError::Internal(error.to_string()))?
+        .tools)
+}
+
+fn mcp_find_centaur_tool(name: &str) -> Result<Option<DiscoveredTool>, ApiError> {
+    Ok(mcp_centaur_tool_catalog()?
+        .into_iter()
+        .find(|tool| tool.name == name))
+}
+
+fn mcp_whoami_result(
+    principal: &centaur_session_sqlx::McpTokenPrincipal,
+    arguments: Value,
+) -> Result<Value, ApiError> {
+    if !arguments.is_null() && !arguments.as_object().is_some_and(serde_json::Map::is_empty) {
+        return Err(ApiError::BadRequest(
+            "centaur_whoami does not accept arguments".to_owned(),
+        ));
+    }
+    Ok(mcp_text_result(
+        serde_json::to_string_pretty(&json!({
+            "principal_id": principal.principal_id,
+            "token_id": principal.token_id,
+            "token_name": principal.name,
+            "scopes": principal.scopes,
+            "expires_at": principal
+                .expires_at
+                .map(|value| value.format(&time::format_description::well_known::Rfc3339))
+                .transpose()
+                .map_err(|error| ApiError::Internal(error.to_string()))?,
+        }))?,
+        false,
+    ))
+}
+
+async fn mcp_centaur_tool_result(
+    state: &AppState,
+    principal: &centaur_session_sqlx::McpTokenPrincipal,
+    tool: DiscoveredTool,
+    arguments: Value,
+) -> Result<Value, ApiError> {
+    let params = serde_json::from_value::<CentaurToolMcpArguments>(arguments)
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    if params.method.trim().is_empty() {
+        return Err(ApiError::BadRequest("method is required".to_owned()));
+    }
+    let method = params.method.trim().to_owned();
+    if tool.requires_proxy {
+        return run_persistent_centaur_tool(
+            state.runtime()?,
+            principal,
+            &tool,
+            &method,
+            params.arguments,
+        )
+        .await;
+    }
+    let output = tokio::task::spawn_blocking(move || {
+        run_local_centaur_tool(&tool, &method, params.arguments)
+    })
+    .await
+    .map_err(|error| ApiError::Internal(error.to_string()))?;
+    match output {
+        Ok(value) => Ok(mcp_text_result(
+            serde_json::to_string_pretty(&value)?,
+            false,
+        )),
+        Err(error) => Ok(mcp_text_result(error, true)),
+    }
+}
+
+async fn run_persistent_centaur_tool(
+    runtime: SessionRuntime,
+    principal: &centaur_session_sqlx::McpTokenPrincipal,
+    tool: &DiscoveredTool,
+    method: &str,
+    arguments: Value,
+) -> Result<Value, ApiError> {
+    let output = runtime
+        .run_persistent_tool_call(PersistentToolCallInput {
+            principal_id: principal.principal_id.clone(),
+            token_id: Some(principal.token_id.clone()),
+            tool_name: tool.name.clone(),
+            method: method.to_owned(),
+            arguments,
+            timeout: Duration::from_secs(120),
+        })
+        .await?;
+    if output.timed_out {
+        return Ok(mcp_text_result(
+            format!(
+                "centaur tool {}.{method} timed out in sandbox {}: {}",
+                tool.name, output.sandbox_id, output.stderr
+            ),
+            true,
+        ));
+    }
+    if output.exit_status != Some(0) {
+        let detail = if output.stderr.is_empty() {
+            output.stdout.trim().to_owned()
+        } else {
+            output.stderr.trim().to_owned()
+        };
+        return Ok(mcp_text_result(
+            format!(
+                "centaur tool {}.{method} failed in sandbox {} with status {:?}: {detail}",
+                tool.name, output.sandbox_id, output.exit_status
+            ),
+            true,
+        ));
+    }
+    let stdout = output.stdout.trim();
+    if stdout.is_empty() {
+        return Ok(mcp_text_result("null".to_owned(), false));
+    }
+    match serde_json::from_str::<Value>(stdout) {
+        Ok(value) => Ok(mcp_text_result(
+            serde_json::to_string_pretty(&value)?,
+            false,
+        )),
+        Err(error) => Ok(mcp_text_result(
+            format!(
+                "centaur tool {}.{method} returned non-json output in sandbox {}: {error}: {stdout}",
+                tool.name, output.sandbox_id
+            ),
+            true,
+        )),
+    }
+}
+
+fn mcp_text_result(text: String, is_error: bool) -> Value {
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": text,
+            },
+        ],
+        "isError": is_error,
+    })
+}
+
+const LOCAL_TOOL_CALL_RUNNER: &str = r#"
+import asyncio
+import importlib
+import importlib.util
+import inspect
+import json
+from pathlib import Path
+import sys
+
+project_dir = Path(sys.argv[1])
+client_module = sys.argv[2]
+method = sys.argv[3]
+payload = json.loads(sys.argv[4])
+
+module_path = project_dir / client_module
+package_name = project_dir.name.replace("-", "_")
+if (project_dir / "__init__.py").is_file() and package_name.isidentifier() and module_path.suffix == ".py":
+    parent = str(project_dir.parent)
+    if parent not in sys.path:
+        sys.path.insert(0, parent)
+    module = importlib.import_module(f"{package_name}.{module_path.stem}")
+else:
+    spec = importlib.util.spec_from_file_location("_centaur_tool_client", module_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load client module from {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+
+target = getattr(module, method, None)
+if target is None and hasattr(module, "_client"):
+    target = getattr(module._client(), method, None)
+if target is None:
+    raise RuntimeError(f"tool has no method {method}")
+
+if isinstance(payload, dict):
+    result = target(**payload)
+elif payload is None:
+    result = target()
+else:
+    result = target(payload)
+if inspect.isawaitable(result):
+    result = asyncio.run(result)
+print(json.dumps(result, default=str, separators=(",", ":")))
+"#;
+
+fn run_local_centaur_tool(
+    tool: &DiscoveredTool,
+    method: &str,
+    arguments: Value,
+) -> Result<Value, String> {
+    let payload = serde_json::to_string(&arguments).map_err(|error| error.to_string())?;
+    let pythonpath = env::var("PYTHONPATH").unwrap_or_else(|_| "/app".to_owned());
+    let output = Command::new("/usr/bin/timeout")
+        .arg("60s")
+        .arg("/usr/local/bin/uvx")
+        .arg("--from")
+        .arg(&tool.project_dir)
+        .arg("python")
+        .arg("-c")
+        .arg(LOCAL_TOOL_CALL_RUNNER)
+        .arg(&tool.project_dir)
+        .arg(&tool.client_module)
+        .arg(method)
+        .arg(payload)
+        .env_clear()
+        .env("HOME", "/tmp/centaur-mcp-tool")
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("PYTHONPATH", pythonpath)
+        .env("UV_CACHE_DIR", "/tmp/centaur-mcp-uv-cache")
+        .output()
+        .map_err(|error| format!("failed to start local tool runner: {error}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if !output.status.success() {
+        let detail = if stderr.is_empty() { stdout } else { stderr };
+        return Err(format!(
+            "centaur tool {}.{method} failed with status {}: {detail}",
+            tool.name, output.status
+        ));
+    }
+    if stdout.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(&stdout).map_err(|error| {
+        format!(
+            "centaur tool {}.{method} returned non-json output: {error}: {stdout}",
+            tool.name
+        )
+    })
+}
+
+async fn authenticate_mcp_bearer(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<centaur_session_sqlx::McpTokenPrincipal>, ApiError> {
+    let Some(token) = bearer_token(headers) else {
+        return Ok(None);
+    };
+    PgSessionStore::new(db_pool(state)?)
+        .authenticate_mcp_token(&token)
+        .await
+        .map_err(ApiError::from)
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    let value = header_value(headers, "Authorization")?;
+    let token = value
+        .strip_prefix("Bearer ")
+        .or_else(|| value.strip_prefix("bearer "))
+        .unwrap_or(value.as_str())
+        .trim();
+    (!token.is_empty()).then(|| token.to_owned())
+}
+
+fn ensure_mcp_scope(scopes: &[String], required: &str) -> Result<(), ApiError> {
+    if scopes
+        .iter()
+        .any(|scope| scope == "*" || scope == required || scope == "mcp:*")
+    {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden(format!(
+            "missing required scope {required}"
+        )))
+    }
+}
+
+fn requested_mcp_protocol_version(params: &Value) -> &'static str {
+    const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
+    match params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .filter(|version| !version.trim().is_empty())
+    {
+        Some("2025-11-25") => "2025-11-25",
+        Some("2025-06-18") => "2025-06-18",
+        Some("2025-03-26") => "2025-03-26",
+        _ => DEFAULT_PROTOCOL_VERSION,
+    }
+}
+
+fn mcp_json_error(id: Value, code: i64, message: &str) -> Response {
+    Json(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+        },
+    }))
+    .into_response()
+}
+
+fn mcp_unauthorized(headers: &HeaderMap) -> Response {
+    let metadata = format!(
+        "{}/.well-known/oauth-protected-resource",
+        request_origin(headers)
+    );
+    let challenge = format!(r#"Bearer resource_metadata="{metadata}", scope="mcp:tools""#);
+    let mut response = (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "ok": false,
+            "error": "missing or invalid MCP bearer token",
+        })),
+    )
+        .into_response();
+    if let Ok(value) = HeaderValue::from_str(&challenge) {
+        response.headers_mut().insert("WWW-Authenticate", value);
+    }
+    response
+}
+
+fn request_origin(headers: &HeaderMap) -> String {
+    if let Ok(public_url) = env::var("CENTAUR_MCP_PUBLIC_URL") {
+        let public_url = public_url.trim().trim_end_matches('/');
+        if !public_url.is_empty() {
+            return public_url.to_owned();
+        }
+    }
+    let proto = header_value(headers, "X-Forwarded-Proto").unwrap_or_else(|| "http".to_owned());
+    let host = header_value(headers, "X-Forwarded-Host")
+        .or_else(|| header_value(headers, "Host"))
+        .unwrap_or_else(|| "127.0.0.1:8080".to_owned());
+    format!("{}://{}", proto.trim(), host.trim())
 }
 
 async fn http_metrics(req: Request, next: Next) -> Response {

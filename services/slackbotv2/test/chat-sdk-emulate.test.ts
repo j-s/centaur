@@ -104,6 +104,78 @@ afterAll(async () => {
 })
 
 describe('slackbotv2', () => {
+  it('issues an MCP bearer token from a Slack DM without handing off to an agent', async () => {
+    const waits: Promise<unknown>[] = []
+    const response = await bot.app.request(
+      '/api/webhooks/slack',
+      signedSlackEvent({
+        event_id: 'Ev-slackbotv2-mcp-token-dm',
+        event: {
+          type: 'message',
+          user: USER_ID,
+          channel: 'D000000001',
+          team: TEAM_ID,
+          ts: '1780000100.000001',
+          text: 'mcp token'
+        }
+      }),
+      {},
+      waitUntilContext(waits)
+    )
+
+    expect(response.status).toBe(200)
+    await Promise.all(waits)
+    expect(codexApi.mcpTokens).toHaveLength(1)
+    expect(codexApi.mcpTokens[0]?.authorization).toBe('Bearer slackbotv2-api-key')
+    expect(codexApi.mcpTokens[0]?.body).toMatchObject({
+      team_id: TEAM_ID,
+      user_id: USER_ID,
+      user_name: 'tester'
+    })
+    expect(codexApi.creates).toHaveLength(0)
+    expect(codexApi.appends).toHaveLength(0)
+    expect(codexApi.executes).toHaveLength(0)
+    const tokenMessage = slackApi.postedMessages.find(message =>
+      stringField(message.text).includes('cmcp_test_secret_token')
+    )
+    expect(tokenMessage).toBeDefined()
+    expect(tokenMessage?.channel).toBe('D000000001')
+    expect(tokenMessage?.text).toContain('/mcp')
+  })
+
+  it('does not print MCP bearer tokens in shared channels', async () => {
+    const parent = await postUserMessage('MCP token request context.')
+    const mention = await postUserMessage(`<@${BOT_USER_ID}> mcp token`, parent.ts)
+    const waits: Promise<unknown>[] = []
+    const response = await bot.app.request(
+      '/api/webhooks/slack',
+      signedSlackEvent({
+        event_id: 'Ev-slackbotv2-mcp-token-channel',
+        event: {
+          type: 'app_mention',
+          user: USER_ID,
+          channel: CHANNEL_ID,
+          team: TEAM_ID,
+          ts: mention.ts,
+          thread_ts: parent.ts,
+          text: `<@${BOT_USER_ID}> mcp token`
+        }
+      }),
+      {},
+      waitUntilContext(waits)
+    )
+
+    expect(response.status).toBe(200)
+    await Promise.all(waits)
+    expect(codexApi.mcpTokens).toHaveLength(0)
+    expect(codexApi.creates).toHaveLength(0)
+    expect(codexApi.appends).toHaveLength(0)
+    expect(codexApi.executes).toHaveLength(0)
+    const text = await threadText(parent.ts)
+    expect(text).toContain('DM me `mcp token`')
+    expect(text).not.toContain('cmcp_')
+  })
+
   it('accepts Slack events on the legacy route', async () => {
     const parent = await postUserMessage('Legacy route context.')
     const mention = await postUserMessage(`<@${BOT_USER_ID}> use the legacy route`, parent.ts)
@@ -3590,13 +3662,13 @@ async function postUserMessage(
   return { ts: String(response.ts) }
 }
 
-async function threadText(threadTs: string): Promise<string> {
-  return (await threadTexts(threadTs)).join('\n')
+async function threadText(threadTs: string, channel: string = CHANNEL_ID): Promise<string> {
+  return (await threadTexts(threadTs, channel)).join('\n')
 }
 
-async function threadTexts(threadTs: string): Promise<string[]> {
+async function threadTexts(threadTs: string, channel: string = CHANNEL_ID): Promise<string[]> {
   const response = await slack.conversations.replies({
-    channel: CHANNEL_ID,
+    channel,
     ts: threadTs,
     limit: 20
   })
@@ -3646,6 +3718,11 @@ type MockSessionRequest<T> = {
   threadKey: string
 }
 
+type MockMcpTokenRequest = {
+  authorization?: string
+  body: Record<string, unknown>
+}
+
 type MockSessionEventRequest = {
   afterEventId: number
   executionId?: string
@@ -3675,6 +3752,7 @@ type MockSessionApi = {
   failNextExecute: boolean
   failNextExecuteAfterAccept: boolean
   holdNextExecute(): () => void
+  mcpTokens: MockMcpTokenRequest[]
   reset(): void
   streamCount: number
   url: string
@@ -3686,6 +3764,7 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
   const eventRequests: MockSessionEventRequest[] = []
   const events: MockSessionEvent[] = []
   const executes: MockSessionRequest<SlackbotV2ExecuteSessionRequest>[] = []
+  const mcpTokens: MockMcpTokenRequest[] = []
   const idempotentExecutions = new Map<string, string>()
   const streams = new Set<ServerResponse>()
   let autoRespond = true
@@ -3707,6 +3786,7 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
       events,
       eventRequests,
       executes,
+      mcpTokens,
       get autoRespond() {
         return autoRespond
       },
@@ -3750,12 +3830,14 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
     creates,
     eventRequests,
     executes,
+    mcpTokens,
     reset() {
       appends.length = 0
       creates.length = 0
       eventRequests.length = 0
       events.length = 0
       executes.length = 0
+      mcpTokens.length = 0
       idempotentExecutions.clear()
       executeHoldRelease?.()
       executeHold = null
@@ -3855,7 +3937,8 @@ async function handleMockCodexRequest(
     failNextExecuteAfterAccept: boolean
     failNextEvents: boolean
     failNextExecute: boolean
-      idempotentExecutions: Map<string, string>
+    idempotentExecutions: Map<string, string>
+    mcpTokens: MockMcpTokenRequest[]
     nextEventId(): number
     port: number
     setFailNextEvents(value: boolean): void
@@ -3865,6 +3948,27 @@ async function handleMockCodexRequest(
   }
 ): Promise<void> {
   const url = new URL(req.url ?? '/', `http://127.0.0.1:${input.port}`)
+  if (url.pathname === '/api/slack/mcp/tokens') {
+    const request = await nodeRequestToWebRequest(req, url)
+    const body = (await request.json()) as Record<string, unknown>
+    input.mcpTokens.push({
+      authorization: req.headers.authorization,
+      body
+    })
+    await sendWebResponse(
+      res,
+      Response.json({
+        created_at: '2026-06-23T00:00:00Z',
+        expires_at: '2026-09-21T00:00:00Z',
+        name: 'Slack MCP token for Test User',
+        principal_id: 'prn_test_user',
+        scopes: ['mcp:tools'],
+        token: 'cmcp_test_secret_token',
+        token_id: `mcp_tok_${input.mcpTokens.length}`
+      })
+    )
+    return
+  }
   const match = /^\/api\/session\/([^/]+)(?:\/(messages|execute|events))?$/.exec(url.pathname)
   if (!match?.[1]) {
     await sendWebResponse(res, new Response('not found', { status: 404 }))
@@ -4018,6 +4122,7 @@ type PatchedSlackApi = {
   failRepliesWithThreadNotFound(channel: string, ts: string): void
   failStreamAppendsAfter(count: number, error: string): void
   failStreamStopsLongerThan(maxChars: number): void
+  postedMessages: Record<string, unknown>[]
   reset(): void
   setUserProfile(userId: string, profile: Record<string, unknown>): void
   userProfileMethodRequestCount(userId: string, method: string): number
@@ -4055,6 +4160,7 @@ type SlackStreamTranscript = {
 async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackApi> {
   const upstreamUrl = loopbackUrl(emulatorUrl)
   const calls: StreamCall[] = []
+  const postedMessages: Record<string, unknown>[] = []
   const threadMessageFiles = new Map<string, Record<string, unknown>[]>()
   const userProfiles = new Map<string, Record<string, unknown>>()
   const userProfileRequests = new Map<string, number>()
@@ -4069,6 +4175,7 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
       calls,
       maxStreamStopChars,
       port,
+      postedMessages,
       streams,
       threadNotFoundReplies,
       threadMessageFiles,
@@ -4087,6 +4194,7 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
       threadMessageFiles.set(key, [...(threadMessageFiles.get(key) ?? []), file])
     },
     calls,
+    postedMessages,
     url: `http://127.0.0.1:${port}`,
     failRepliesWithThreadNotFound(channel: string, ts: string) {
       threadNotFoundReplies.add(slackReplyKey(channel, ts))
@@ -4100,6 +4208,7 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
     },
     reset() {
       calls.length = 0
+      postedMessages.length = 0
       maxStreamStopChars = null
       appendFailure.remaining = -1
       appendFailure.error = ''
@@ -4130,6 +4239,7 @@ async function handlePatchedSlackRequest(
     calls: StreamCall[]
     maxStreamStopChars: number | null
     port: number
+    postedMessages: Record<string, unknown>[]
     streams: Map<string, StreamRecord>
     threadNotFoundReplies: Set<string>
     threadMessageFiles: Map<string, Record<string, unknown>[]>
@@ -4176,6 +4286,9 @@ async function handlePatchedSlackRequest(
     input.calls.push({ method: 'assistant.threads.setTitle', body })
     await sendWebResponse(res, Response.json({ ok: true }))
     return
+  }
+  if (path === '/api/chat.postMessage') {
+    input.postedMessages.push(await requestBody(request.clone()))
   }
   if (path === '/api/users.info' || path === '/api/users.profile.get') {
     const userId = url.searchParams.get('user') ?? stringField((await requestBody(request)).user)
